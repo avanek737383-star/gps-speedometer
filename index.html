@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#070b12">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <title>Speedometer HUD — Ad-Free</title>
+  <style>
+    :root {
+      --bg: #070b12;
+      --panel: #101826;
+      --panel2: #162133;
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      min-height: 100dvh;
+    }
+    body.mirrored .hud-main { transform: scaleX(-1); }
+    body.overspeed { background: #1e080b; }
+    .wrap {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: max(10px, env(safe-area-inset-top)) 14px max(18px, env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 16px;
+    }
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: var(--muted);
+      box-shadow: 0 0 8px currentColor;
+    }
+    .dot.live { background: var(--green); color: var(--green); }
+    .dot.warn { background: var(--amber); color: var(--amber); }
+    .controls {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    button.btn {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.btn.on {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #7dd3fc;
+    }
+    .unit-switch {
+      display: inline-flex;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+    }
+    .unit-switch button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 14px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .unit-switch button.active {
+      background: var(--accent);
+      color: #06131f;
+    }
+    .dial-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 16px 12px 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    svg.dial {
+      width: min(350px, 88vw);
+      height: auto;
+      display: block;
+      filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.6));
+    }
+    .alt-unit-pill {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 14px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #cbd5e1;
+      font-variant-numeric: tabular-nums;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+    .stat {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 11px 12px;
+    }
+    .stat-k {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .stat-v {
+      font-size: 19px;
+      font-weight: 700;
+      margin-top: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 12px 14px;
+    }
+    .limit-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .limit-pills {
+      display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+    }
+    .limit-pills button {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .limit-pills button.active {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fcd34d;
+    }
+    .perm-banner {
+      display: none;
+      background: rgba(245, 158, 11, 0.16);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 13px;
+      text-align: center;
+      cursor: pointer;
+    }
+    @media (max-width: 520px) {
+      .stats-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <span class="dot warn" id="gpsDot"></span>
+        <span>Speedometer HUD</span>
+        <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Starting GPS...</span>
+      </div>
+      <div class="controls">
+        <div class="unit-switch">
+          <button id="uMph" class="active">MPH</button>
+          <button id="uKmh">KM/H</button>
+        </div>
+        <button class="btn" id="btnMirror">Mirror HUD</button>
+        <button class="btn" id="btnResetTrip">Reset Trip</button>
+      </div>
+    </div>
+
+    <div class="perm-banner" id="permBanner">Tap here to grant Location permission for GPS Speedometer</div>
+
+    <div class="hud-main">
+      <div class="dial-card">
+        <svg class="dial" viewBox="0 0 300 300">
+          <defs>
+            <linearGradient id="bezelGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#333942"/>
+              <stop offset="50%" stop-color="#14181f"/>
+              <stop offset="100%" stop-color="#2b313a"/>
+            </linearGradient>
+            <radialGradient id="faceGrad" cx="50%" cy="45%" r="55%">
+              <stop offset="0%" stop-color="#ffffff"/>
+              <stop offset="88%" stop-color="#f1f5f9"/>
+              <stop offset="100%" stop-color="#cbd5e1"/>
+            </radialGradient>
+          </defs>
+          <!-- Outer black bezel -->
+          <circle cx="150" cy="150" r="144" fill="url(#bezelGrad)" stroke="#090c10" stroke-width="3"/>
+          <circle cx="150" cy="150" r="131" fill="#0f172a"/>
+          <!-- White gauge face -->
+          <circle cx="150" cy="150" r="127" fill="url(#faceGrad)" stroke="#94a3b8" stroke-width="1.5"/>
+
+          <!-- Decorative screw heads -->
+          <circle cx="110" cy="147" r="4" fill="#1e293b"/>
+          <path d="M108 147 L112 147 M110 145 L110 149" stroke="#94a3b8" stroke-width="0.9"/>
+          <circle cx="190" cy="147" r="4" fill="#1e293b"/>
+          <path d="M188 147 L192 147 M190 145 L190 149" stroke="#94a3b8" stroke-width="0.9"/>
+
+          <!-- Dynamic ticks & labels -->
+          <g id="dialTicks"></g>
+
+          <!-- Digital inset window -->
+          <rect x="96" y="182" width="108" height="32" rx="4" fill="#0f141c" stroke="#334155" stroke-width="2"/>
+          <text id="dialDigital" x="150" y="205" text-anchor="middle" fill="#ff5a36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="800">0</text>
+
+          <!-- Unit + GPS text -->
+          <text id="dialUnit" x="150" y="238" text-anchor="middle" fill="#0f172a" font-size="22" font-weight="900" letter-spacing="1">MPH</text>
+          <text x="150" y="255" text-anchor="middle" fill="#334155" font-size="12" font-weight="800" letter-spacing="2">GPS</text>
+
+          <!-- Red needle -->
+          <g id="needle" transform="rotate(-135 150 150)">
+            <polygon points="146,166 154,166 151.6,40 148.4,40" fill="#ef4444" stroke="#991b1b" stroke-width="0.6"/>
+            <circle cx="150" cy="150" r="12" fill="#dc2626" stroke="#991b1b" stroke-width="1.5"/>
+            <circle cx="150" cy="150" r="5" fill="#f87171"/>
+          </g>
+        </svg>
+
+        <div class="alt-unit-pill" id="speedAlt">0 km/h</div>
+      </div>
+
+      <div class="stats-grid" style="margin-top: 12px;">
+        <div class="stat">
+          <div class="stat-k">GPS Accuracy</div>
+          <div class="stat-v" id="stAcc">--</div>
+        </div>
+        <div class="stat">
+          <div class="stat-k">Heading</div>
+          <div class="stat-v" id="stHead">--</div>
+        </div>
+        <div class="stat">
+          <div class="stat-k">Altitude</div>
+          <div class="stat-v" id="stAlt">--</div>
+        </div>
+        <div class="stat">
+          <div class="stat-k">Max Speed</div>
+          <div class="stat-v" id="stMax">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-k">Trip Distance</div>
+          <div class="stat-v" id="stDist">0.00 mi</div>
+        </div>
+        <div class="stat">
+          <div class="stat-k">Avg / Time</div>
+          <div class="stat-v" id="stAvg">0 · 00:00</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card limit-row">
+      <div class="stat-k">Speed Alert Cap: <strong id="limitVal" style="color:var(--text)">OFF</strong></div>
+      <div class="limit-pills" id="limitPills">
+        <button data-cap="0" class="active">OFF</button>
+        <button data-cap="45">45</button>
+        <button data-cap="55">55</button>
+        <button data-cap="65">65</button>
+        <button data-cap="75">75</button>
+        <button data-cap="85">85</button>
+        <button data-cap="100">100</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const NS = 'http://www.w3.org/2000/svg';
+
+  let unit = localStorage.getItem('spd_unit') || 'mph';
+  let mirror = false;
+  let gpsWatchId = null;
+  let wakeLock = null;
+  let speedCap = 0;
+
+  let smoothMps = 0;
+  let maxMps = 0;
+  let distM = 0;
+  let tripStartMs = Date.now();
+  let lastFix = null;
+  let accM = null;
+  let headingDeg = null;
+  let altM = null;
+
+  function toUnit(mps) { return unit === 'mph' ? mps * 2.236936 : mps * 3.6; }
+  function uLabel() { return unit === 'mph' ? 'MPH' : 'KM/H'; }
+  function scaleMax() { return unit === 'mph' ? 100 : 160; }
+
+  // Build Auto Meter Phantom-style ticks (-135 deg to +135 deg from 12 o'clock)
+  function buildDial() {
+    const g = $('dialTicks');
+    g.innerHTML = '';
+    const maxV = scaleMax();
+    const stepMinor = unit === 'mph' ? 2 : 4;
+    const stepMid = unit === 'mph' ? 10 : 20;
+    const stepMajor = unit === 'mph' ? 20 : 20;
+
+    for (let v = 0; v <= maxV; v += stepMinor) {
+      const frac = v / maxV;
+      const deg = -135 + frac * 270;
+      const rad = (deg - 90) * Math.PI / 180;
+      const isMajor = (v % stepMajor === 0);
+      const isMid = !isMajor && (v % stepMid === 0);
+
+      const rOut = 122;
+      const rIn = isMajor ? 102 : (isMid ? 109 : 114);
+      const x1 = 150 + Math.cos(rad) * rIn;
+      const y1 = 150 + Math.sin(rad) * rIn;
+      const x2 = 150 + Math.cos(rad) * rOut;
+      const y2 = 150 + Math.sin(rad) * rOut;
+
+      const line = document.createElementNS(NS, 'line');
+      line.setAttribute('x1', x1.toFixed(1));
+      line.setAttribute('y1', y1.toFixed(1));
+      line.setAttribute('x2', x2.toFixed(1));
+      line.setAttribute('y2', y2.toFixed(1));
+      line.setAttribute('stroke', '#0f172a');
+      line.setAttribute('stroke-width', isMajor ? '3.2' : (isMid ? '2.0' : '1.1'));
+      g.appendChild(line);
+
+      if (isMajor || isMid) {
+        const rTxt = isMajor ? 84 : 92;
+        const tx = 150 + Math.cos(rad) * rTxt;
+        const ty = 150 + Math.sin(rad) * rTxt + (isMajor ? 6 : 4);
+        const txt = document.createElementNS(NS, 'text');
+        txt.setAttribute('x', tx.toFixed(1));
+        txt.setAttribute('y', ty.toFixed(1));
+        txt.setAttribute('text-anchor', 'middle');
+        txt.setAttribute('fill', '#0f172a');
+        txt.setAttribute('font-family', '-apple-system, BlinkMacSystemFont, "Arial Black", sans-serif');
+        txt.setAttribute('font-weight', '900');
+        txt.setAttribute('font-size', isMajor ? '18' : '11');
+        txt.textContent = String(v);
+        g.appendChild(txt);
+      }
+    }
+  }
+
+  function setUnit(u) {
+    unit = u;
+    localStorage.setItem('spd_unit', u);
+    $('uMph').classList.toggle('active', u === 'mph');
+    $('uKmh').classList.toggle('active', u === 'kmh');
+    $('dialUnit').textContent = uLabel();
+    buildDial();
+    render();
+  }
+
+  $('uMph').onclick = () => setUnit('mph');
+  $('uKmh').onclick = () => setUnit('kmh');
+
+  $('btnMirror').onclick = () => {
+    mirror = !mirror;
+    document.body.classList.toggle('mirrored', mirror);
+    $('btnMirror').classList.toggle('on', mirror);
+  };
+
+  $('btnResetTrip').onclick = () => {
+    maxMps = 0;
+    distM = 0;
+    tripStartMs = Date.now();
+    render();
+  };
+
+  $('limitPills').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-cap]');
+    if (!btn) return;
+    speedCap = parseFloat(btn.dataset.cap);
+    document.querySelectorAll('#limitPills button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    render();
+  });
+
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator && !wakeLock) {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      }
+    } catch (_) {}
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') requestWakeLock();
+  });
+  window.addEventListener('pointerdown', requestWakeLock, { passive: true });
+
+  function haversineM(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function compassDir(deg) {
+    if (deg === null || Number.isNaN(deg)) return '--';
+    const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+    return `${dirs[Math.round(deg / 45) % 8]} ${Math.round(deg)}°`;
+  }
+
+  function startGPS() {
+    if (!('geolocation' in navigator)) {
+      $('gpsState').textContent = 'GPS unsupported';
+      return;
+    }
+    if (gpsWatchId !== null) return;
+    requestWakeLock();
+    $('gpsDot').className = 'dot warn';
+    $('gpsState').textContent = 'Acquiring GPS...';
+
+    gpsWatchId = navigator.geolocation.watchPosition(
+      pos => {
+        sessionStorage.setItem('perm_gps', 'granted');
+        $('permBanner').style.display = 'none';
+        const c = pos.coords;
+        accM = c.accuracy;
+        altM = typeof c.altitude === 'number' ? c.altitude : null;
+        let spd = (typeof c.speed === 'number' && !Number.isNaN(c.speed) && c.speed >= 0) ? c.speed : null;
+
+        if (lastFix) {
+          const dt = (pos.timestamp - lastFix.ts) / 1000;
+          const d = haversineM(lastFix.lat, lastFix.lon, c.latitude, c.longitude);
+          if (dt > 0.3 && d > 1.5 && c.accuracy < 60) distM += d;
+          if (spd === null && dt > 0.4) spd = d / dt;
+        }
+        lastFix = { lat: c.latitude, lon: c.longitude, ts: pos.timestamp };
+
+        if (typeof c.heading === 'number' && !Number.isNaN(c.heading) && c.heading >= 0) {
+          headingDeg = c.heading;
+        }
+        if (spd !== null) {
+          if (spd < 0.4) spd = 0;
+          smoothMps = smoothMps === 0 ? spd : smoothMps * 0.6 + spd * 0.4;
+          if (smoothMps > maxMps) maxMps = smoothMps;
+        }
+        $('gpsDot').className = 'dot live';
+        $('gpsState').textContent = 'GPS Active';
+        render();
+      },
+      err => {
+        $('gpsDot').className = 'dot warn';
+        $('gpsState').textContent = 'GPS Blocked';
+        if (err.code === 1) {
+          sessionStorage.setItem('perm_gps', 'denied');
+          $('permBanner').style.display = 'block';
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 300, timeout: 10000 }
+    );
+  }
+
+  $('permBanner').onclick = () => {
+    gpsWatchId = null;
+    startGPS();
+  };
+
+  function fmtTime(sec) {
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function render() {
+    const val = toUnit(smoothMps);
+    const altVal = unit === 'mph' ? smoothMps * 3.6 : smoothMps * 2.236936;
+    const altUnit = unit === 'mph' ? 'km/h' : 'mph';
+
+    $('dialDigital').textContent = String(Math.round(val));
+    $('speedAlt').textContent = `${Math.round(altVal)} ${altUnit}`;
+
+    const frac = Math.max(0, Math.min(1, val / scaleMax()));
+    const deg = -135 + frac * 270;
+    $('needle').setAttribute('transform', `rotate(${deg.toFixed(1)} 150 150)`);
+
+    const over = speedCap > 0 && val > speedCap;
+    document.body.classList.toggle('overspeed', over);
+
+    $('stAcc').textContent = accM !== null
+      ? (unit === 'mph' ? `±${Math.round(accM * 3.28084)} ft` : `±${Math.round(accM)} m`)
+      : '--';
+    $('stHead').textContent = compassDir(headingDeg);
+    $('stAlt').textContent = altM !== null
+      ? (unit === 'mph' ? `${Math.round(altM * 3.28084)} ft` : `${Math.round(altM)} m`)
+      : '--';
+    $('stMax').textContent = `${Math.round(toUnit(maxMps))} ${uLabel().toLowerCase()}`;
+    $('stDist').textContent = unit === 'mph'
+      ? `${(distM / 1609.344).toFixed(2)} mi`
+      : `${(distM / 1000).toFixed(2)} km`;
+
+    const elapsedSec = Math.max(1, (Date.now() - tripStartMs) / 1000);
+    const avgMps = distM / elapsedSec;
+    $('stAvg').textContent = `${Math.round(toUnit(avgMps))} · ${fmtTime(elapsedSec)}`;
+    $('limitVal').textContent = speedCap > 0 ? `${speedCap} ${uLabel()}` : 'OFF';
+  }
+
+  setUnit(unit);
+  requestWakeLock();
+  startGPS();
+  setInterval(render, 1000);
+})();
+</script>
+</body>
+</html>
