@@ -34,10 +34,10 @@
     body.mirrored .hud-main { transform: scaleX(-1); }
     body.overspeed { background: #1e080b; }
     svg.dial, .alt-unit-pill { transition: opacity 0.4s ease; }
-    body.stale svg.dial { opacity: 0.45; }
-    body.stale .alt-unit-pill { opacity: 0.5; }
-    body.stale #needle polygon { fill: #64748b; stroke: #475569; }
-    body.stale #dialDigital { fill: #94a3b8; }
+    body.stale svg.dial, body.no-fix svg.dial { opacity: 0.45; }
+    body.stale .alt-unit-pill, body.no-fix .alt-unit-pill { opacity: 0.5; }
+    body.stale #needle polygon, body.no-fix #needle polygon { fill: #64748b; stroke: #475569; }
+    body.stale #dialDigital, body.no-fix #dialDigital { fill: #94a3b8; }
     .wrap {
       max-width: 760px;
       margin: 0 auto;
@@ -212,8 +212,8 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.2</span>
-        <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Starting GPS...</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.3</span>
+        <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
         <button class="btn" id="btnMirror">Mirror HUD</button>
@@ -221,7 +221,7 @@
       </div>
     </div>
 
-    <div class="perm-banner" id="permBanner">Tap here to grant Location permission for GPS Speedometer</div>
+    <div class="perm-banner" id="permBanner">Location not allowed yet — speed stays 0 until GPS is allowed. Tap to request permission.</div>
 
     <div class="hud-main">
       <div class="dial-card">
@@ -332,6 +332,10 @@
   let accM = null;
   let headingDeg = null;
   let altM = null;
+  // No fix yet (permission pending/denied, or GPS not acquired) means speed is
+  // exactly 0. There is no placeholder/default speed; only a real GPS fix moves this.
+  let hasFix = false;
+  let locationDenied = false;
 
   function toUnit(mps) { return unit === 'mph' ? mps * 2.236936 : mps * 3.6; }
   function uLabel() { return unit === 'mph' ? 'MPH' : 'KM/H'; }
@@ -435,32 +439,84 @@
     return `${dirs[Math.round(deg / 45) % 8]} ${Math.round(deg)}°`;
   }
 
+  function setWaitingState(stateText, bannerText) {
+    if (!hasFix || locationDenied) smoothMps = 0;
+    $('gpsDot').className = 'dot warn';
+    $('gpsState').textContent = stateText;
+    if (bannerText) {
+      $('permBanner').textContent = bannerText;
+      $('permBanner').style.display = 'block';
+    } else {
+      $('permBanner').style.display = 'none';
+    }
+    render();
+  }
+
   function startGPS() {
     if (!('geolocation' in navigator)) {
-      $('gpsState').textContent = 'GPS unsupported';
+      setWaitingState('GPS unsupported \u2014 speed 0', null);
       return;
     }
     if (gpsWatchId !== null) return;
-    $('gpsDot').className = 'dot warn';
-    $('gpsState').textContent = 'Acquiring GPS...';
-
+    setWaitingState(
+      'Waiting for location permission\u2026',
+      'Location not allowed yet \u2014 speed stays 0 until GPS is allowed. Tap to request permission.'
+    );
+    if (navigator.permissions && navigator.permissions.query) {
+      navigator.permissions.query({ name: 'geolocation' }).then(result => {
+        const apply = () => {
+          if (result.state !== 'denied' && hasFix && !locationDenied) return;
+          if (result.state === 'denied') {
+            locationDenied = true;
+            setWaitingState(
+              'Location denied \u2014 speed 0',
+              'Location permission denied \u2014 speed stays 0. Allow location for this site in browser settings, then tap here to retry.'
+            );
+          } else if (result.state === 'granted') {
+            if (locationDenied) {
+              // Permission was just granted in settings: the denied watch may
+              // never deliver, so restart it. Speed stays 0 until a real fix.
+              locationDenied = false;
+              hasFix = false;
+              lastFix = null;
+              smoothMps = 0;
+              if (gpsWatchId !== null) navigator.geolocation.clearWatch(gpsWatchId);
+              gpsWatchId = null;
+              startGPS();
+              return;
+            }
+            setWaitingState('Acquiring GPS \u2014 speed 0 until first fix', null);
+          } else {
+            setWaitingState(
+              'Waiting for location permission\u2026',
+              'Location not allowed yet \u2014 speed stays 0 until GPS is allowed. Tap to request permission.'
+            );
+          }
+        };
+        apply();
+        result.onchange = apply;
+      }).catch(() => {});
+    }
     gpsWatchId = navigator.geolocation.watchPosition(
       pos => {
-        sessionStorage.setItem('perm_gps', 'granted');
+        hasFix = true;
+        locationDenied = false;
         $('permBanner').style.display = 'none';
         const c = pos.coords;
         accM = c.accuracy;
         altM = typeof c.altitude === 'number' ? c.altitude : null;
         let spd = (typeof c.speed === 'number' && !Number.isNaN(c.speed) && c.speed >= 0) ? c.speed : null;
-
+        if (spd !== null && spd > 70) spd = null;
         if (lastFix) {
           const dt = (pos.timestamp - lastFix.ts) / 1000;
           const d = haversineM(lastFix.lat, lastFix.lon, c.latitude, c.longitude);
           if (dt > 0.3 && d > 1.5 && c.accuracy < 60) distM += d;
-          if (spd === null && dt > 0.4) spd = d / dt;
+          if (spd === null && dt > 0.4 && c.accuracy < 60 &&
+              d > (lastFix.acc || 0) + c.accuracy && d / dt <= 70) {
+            spd = d / dt;
+          }
         }
-        lastFix = { lat: c.latitude, lon: c.longitude, ts: pos.timestamp };
-
+        lastFix = { lat: c.latitude, lon: c.longitude, ts: pos.timestamp, acc: c.accuracy };
         if (typeof c.heading === 'number' && !Number.isNaN(c.heading) && c.heading >= 0) {
           headingDeg = c.heading;
         }
@@ -474,11 +530,21 @@
         render();
       },
       err => {
-        $('gpsDot').className = 'dot warn';
-        $('gpsState').textContent = 'GPS Blocked';
         if (err.code === 1) {
-          sessionStorage.setItem('perm_gps', 'denied');
-          $('permBanner').style.display = 'block';
+          locationDenied = true;
+          setWaitingState(
+            'Location denied \u2014 speed 0',
+            'Location permission denied \u2014 speed stays 0. Allow location for this site in browser settings, then tap here to retry.'
+          );
+        } else if (!hasFix) {
+          setWaitingState(
+            err.code === 3 ? 'Waiting for GPS fix \u2014 speed 0' : 'GPS unavailable \u2014 speed 0',
+            'Waiting for a GPS fix \u2014 speed stays 0 until location is available.'
+          );
+        } else {
+          $('gpsDot').className = 'dot warn';
+          $('gpsState').textContent = 'GPS unavailable \u2014 last reading';
+          render();
         }
       },
       { enableHighAccuracy: true, maximumAge: 300, timeout: 10000 }
@@ -486,7 +552,14 @@
   }
 
   $('permBanner').onclick = () => {
+    if (gpsWatchId !== null && 'geolocation' in navigator) {
+      navigator.geolocation.clearWatch(gpsWatchId);
+    }
     gpsWatchId = null;
+    hasFix = false;
+    locationDenied = false;
+    lastFix = null;
+    smoothMps = 0;
     startGPS();
   };
 
@@ -497,15 +570,17 @@
   }
 
   function render() {
-    const val = toUnit(smoothMps);
-    const altVal = unit === 'mph' ? smoothMps * 3.6 : smoothMps * 2.236936;
+    const showSpeed = hasFix && !locationDenied;
+    const val = showSpeed ? toUnit(smoothMps) : 0;
+    const altVal = showSpeed ? (unit === 'mph' ? smoothMps * 3.6 : smoothMps * 2.236936) : 0;
     const altUnit = unit === 'mph' ? 'km/h' : 'mph';
 
     $('dialDigital').textContent = String(Math.round(val));
     $('speedAlt').textContent = `${Math.round(altVal)} ${altUnit}`;
 
-    const stale = !lastFix || (Date.now() - lastFix.ts > 5000);
+    const stale = showSpeed && !!lastFix && (Date.now() - lastFix.ts > 5000);
     document.body.classList.toggle('stale', stale);
+    document.body.classList.toggle('no-fix', !showSpeed);
     if (stale && $('gpsState').textContent === 'GPS Active') {
       $('gpsState').textContent = 'GPS stale \u2014 last reading';
       $('gpsDot').className = 'dot warn';
@@ -517,14 +592,14 @@
     const deg = -135 + frac * 270;
     $('needle').setAttribute('transform', `rotate(${deg.toFixed(1)} 150 150)`);
 
-    const over = speedCap > 0 && val > speedCap;
+    const over = showSpeed && speedCap > 0 && val > speedCap;
     document.body.classList.toggle('overspeed', over);
 
-    $('stAcc').textContent = accM !== null
+    $('stAcc').textContent = showSpeed && accM !== null
       ? (unit === 'mph' ? `±${Math.round(accM * 3.28084)} ft` : `±${Math.round(accM)} m`)
       : '--';
-    $('stHead').textContent = compassDir(headingDeg);
-    $('stAlt').textContent = altM !== null
+    $('stHead').textContent = compassDir(showSpeed ? headingDeg : null);
+    $('stAlt').textContent = showSpeed && altM !== null
       ? (unit === 'mph' ? `${Math.round(altM * 3.28084)} ft` : `${Math.round(altM)} m`)
       : '--';
     $('stMax').textContent = `${Math.round(toUnit(maxMps))} ${uLabel().toLowerCase()}`;
