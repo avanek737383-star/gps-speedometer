@@ -5,13 +5,13 @@ assert "max(7rem, calc(env(safe-area-inset-top) + 4.75rem))" in s
 assert "speedAlt" in s and "unit === 'mph' ? 'kmh' : 'mph'" in s
 assert "btnMirror" not in s and "Mirror HUD" not in s and "mirrored" not in s and "btnResetTrip" in s
 assert "justify-content: center" in s and "width: 100%" in s  # Reset Trip centered
-assert pathlib.Path("VERSION").read_text().strip()=="1.1.6"
+assert pathlib.Path("VERSION").read_text().strip()=="1.1.7"
 assert "90 : 150" in s and 'width="76"' in s
 print("ok")
 
 assert 'body.stale' in s and 'text-align: center' in s
 # v1.1.3: 0 until location is allowed and a real fix arrives; no placeholder speed
-assert "v1.1.6" in s
+assert "v1.1.7" in s
 assert "demo" not in s.lower()
 assert "let targetMps = 0" in s and "let displayMps = 0" in s and "let hasFix = false" in s
 assert "smoothMps" not in s  # per-fix decay average is gone (3-2-1-0 lag)
@@ -24,45 +24,80 @@ assert "const val = showSpeed ? toUnit(displayMps) : 0" in s
 assert "hasFix && !locationDenied" in s
 assert "clearWatch" in s
 assert "d > (lastFix.acc || 0) + c.accuracy" in s
-print("ok v1.1.6 mirror-removed reset-centered")
+print("ok v1.1.7 mirror-removed reset-centered")
 
-# v1.1.6: needle flows, stopped reads 0 without the 3-2-1 countdown.
-# Exercise the actual filterSpeed/stepDisplay code from index.html in node.
+# v1.1.7: universally smooth needle. Andrew's Dec 26 road test of v1.1.6:
+# it smoothly jumped reading-to-reading but paused between 1Hz GPS fixes,
+# unlike a real car. Now: predict speed between fixes (smoothed/clamped
+# acceleration, decaying horizon) + critically damped spring needle, loop
+# running while GPS is live. Exercise the actual code from index.html.
 assert "requestAnimationFrame(animateNeedle)" in s and "kickNeedle()" in s
 assert "maximumAge: 0" in s
+assert "stepDisplay" not in s  # exponential chase (rush-pause-rush) is gone
 import json, re, shutil, subprocess
 if shutil.which("node"):
     fns = ""
-    for name in ("filterSpeed", "stepDisplay"):
+    for name in ("filterSpeed", "estimateAccel", "predictSpeed", "stepNeedle"):
         m = re.search(r"function " + name + r"\b.*?^  }", s, re.S | re.M)
         assert m, name
         fns += m.group(0) + "\n"
     js = fns + """
-const mph = mps => mps * 2.236936, mps = v => v / 2.236936;
-// Stopped reading zeroes the target immediately, from any speed.
+const mph = m => m * 2.236936, mps = v => v / 2.236936;
+// True speed profile, GPS fix once per second, needle at 60fps.
+function sim(trueMph, secs, startMph) {
+  let target = mps(startMph), accel = 0;
+  let prevRaw = startMph ? mps(startMph) : null, lastFix = -9;
+  let st = { pos: mps(startMph), vel: 0 };
+  const rows = []; let pause = 0, maxVelJump = 0;
+  for (let f = 0; f <= secs * 60; f++) {
+    const t = f / 60;
+    if (Math.abs(t - Math.round(t)) < 1e-9) {
+      lastFix = t;
+      let spd = mps(trueMph(t)); if (spd < 0.4) spd = 0;
+      accel = estimateAccel(accel, prevRaw, spd, 1);
+      prevRaw = spd;
+      target = filterSpeed(target, spd, 1);
+    }
+    const pred = predictSpeed(target, accel, t - lastFix);
+    const before = st.pos, velBefore = st.vel;
+    st = stepNeedle(st.pos, st.vel, pred, 1 / 60);
+    if (t >= 2 && t < 6 && Math.abs(st.pos - before) < 0.0008) pause++;
+    if (t >= 1) maxVelJump = Math.max(maxVelJump, Math.abs(st.vel - velBefore));
+    rows.push(+mph(st.pos).toFixed(3));
+  }
+  return { rows, pause, maxVelJump, peak: Math.max(...rows),
+           final: rows[rows.length - 1], at: sec => rows[Math.round(sec * 60)] };
+}
+const acc = sim(t => Math.min(45, t * 6), 12, 0);    // brisk accel to cruise
+const brk = sim(t => Math.max(0, 45 - t * 8), 8, 45); // hard braking to stop
+const cruise = sim(() => 30, 4, 30);
 console.log(JSON.stringify({
   stopTarget: filterSpeed(mps(3), 0, 1),
-  // 7 -> 12 MPH: needle passes through in-between values, settles < 1s.
-  rise: (() => { let d = mps(7); const seen = [];
-    for (let t = 0; t < 90; t++) { d = stepDisplay(d, mps(12), 1/60); seen.push(+mph(d).toFixed(2)); }
-    return seen; })(),
-  // 3 MPH -> stopped: display reaches exactly 0 fast, no seconds-long tail.
-  stop: (() => { let d = mps(3); const seen = [];
-    for (let t = 0; t < 60; t++) { d = stepDisplay(d, 0, 1/60); seen.push(+mph(d).toFixed(2)); }
-    return seen; })(),
+  predStop: predictSpeed(0, 3, 2),
+  predAsymptote: +mph(predictSpeed(mps(30), 2, 60)).toFixed(2),
+  accelClamp: estimateAccel(0, 0, 50, 1),
+  accPause: acc.pause, brkPause: brk.pause,
+  accMaxVelJump: +acc.maxVelJump.toFixed(3),
+  accMono: acc.rows.slice(60, 420).every((v, i, a) => i === 0 || v >= a[i-1] - 0.001),
+  brkMono: brk.rows.slice(60, 360).every((v, i, a) => i === 0 || v <= a[i-1] + 0.001),
+  accAt5: acc.at(5), accPeak: acc.peak, accFinal: acc.final,
+  brkAt3: brk.at(3), brkFinal: brk.final, brkZeroAt: brk.rows.indexOf(0) / 60,
+  cruisePeak: cruise.peak, cruiseFinal: cruise.final,
 }));
 """
     out = json.loads(subprocess.check_output(["node", "-e", js], text=True))
-    assert out["stopTarget"] == 0
-    rise = out["rise"]
-    assert rise[0] > 7 and rise[0] < 8, rise[:3]          # flows, does not jump
-    assert all(b >= a for a, b in zip(rise, rise[1:]))    # monotonic
-    assert any(9 < v < 11 for v in rise)                  # passes through middle
-    assert round(rise[59]) == 12                           # digital reads 12 within 1s
-    assert rise[-1] == 12 and rise.index(12) < 75         # needle settles exactly <1.25s
-    stop = out["stop"]
-    assert stop.index(0) < 30, stop                       # 0 within 0.5s at 60fps
-    assert all(v == 0 for v in stop[stop.index(0):])
-    print("ok v1.1.6 needle-flow stop-zero", "rise[:5]=", rise[:5], "stop[:8]=", stop[:8])
+    assert out["stopTarget"] == 0 and out["predStop"] == 0
+    assert out["predAsymptote"] < 36, out          # prediction cannot run away
+    assert out["accelClamp"] <= 4, out             # clamped to car-plausible
+    assert out["accPause"] == 0 and out["brkPause"] == 0, out  # never pauses mid-change
+    assert out["accMono"] and out["brkMono"], out  # sweeps one way, no wobble
+    assert 24 < out["accAt5"] < 30, out            # tracking brisk accel (true 30)
+    assert out["accPeak"] < 47.5, out              # small overshoot into cruise
+    assert abs(out["accFinal"] - 45) < 0.5, out    # settles on cruise speed
+    assert 20 < out["brkAt3"] < 27, out            # tracking hard braking (true 21)
+    assert out["brkFinal"] == 0 and out["brkZeroAt"] < 6.5, out  # exactly 0, no tail
+    assert out["cruisePeak"] == 30 and out["cruiseFinal"] == 30, out
+    print("ok v1.1.7 smooth-needle", {k: out[k] for k in
+          ("accPause", "brkPause", "accAt5", "accPeak", "brkAt3", "brkZeroAt")})
 else:
-    print("node not found; needle-flow simulation skipped")
+    print("node not found; smooth-needle simulation skipped")

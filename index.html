@@ -208,7 +208,7 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.6</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.7</span>
         <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
@@ -318,12 +318,23 @@
   let gpsWatchId = null;
   let speedCap = 0;
 
-  // targetMps is the latest GPS-derived speed; displayMps is what the needle
-  // and digital readout show, animated toward the target every frame so the
-  // needle flows like a real gauge instead of jumping once per GPS fix.
+  // GPS only delivers about one fix per second, so a needle that simply
+  // chases each reading rushes, pauses, then rushes again (Andrew's Dec 26
+  // road test of v1.1.6: better, but not smooth like a real car). A real
+  // gauge has a continuous sensor and physical inertia. We fake both:
+  // targetMps is the latest GPS-derived speed, accelMps2 is the estimated
+  // acceleration, and between fixes the needle follows a predicted speed
+  // (target extrapolated along that acceleration, decaying so a lost fix
+  // cannot run away). The needle itself is a critically damped spring, so
+  // its position AND velocity are continuous in both directions -- it
+  // sweeps up and down without ever pausing or changing speed abruptly.
   let targetMps = 0;
   let displayMps = 0;
+  let displayVelMps2 = 0;
+  let accelMps2 = 0;
+  let prevRawSpd = null;
   let lastSpeedTs = null;
+  let lastSpeedWallMs = null;
   let animFrame = null;
   let lastAnimMs = null;
   let maxMps = 0;
@@ -349,22 +360,66 @@
   function filterSpeed(prev, spd, dtSec) {
     if (spd === 0) return 0;
     if (prev === 0 || !(dtSec > 0)) return spd;
-    const alpha = 1 - Math.exp(-dtSec / 0.45);
+    const alpha = 1 - Math.exp(-dtSec / 0.3);
     return prev + (spd - prev) * alpha;
   }
 
-  // One animation frame of needle travel toward the target: exponential
-  // approach, frame-rate independent. Fast enough to feel live (about 95%
-  // of the way in well under a second), smooth enough to flow through the
-  // values in between. Settling snaps exactly, and under 0.5 MPH with a
-  // stopped target reads exactly 0 instead of lingering at 1.
-  function stepDisplay(display, target, dtSec) {
-    if (!(dtSec > 0)) return display;
-    const tau = target === 0 ? 0.14 : (target > display ? 0.22 : 0.18);
-    const next = display + (target - display) * (1 - Math.exp(-dtSec / tau));
-    if (target === 0 && next < 0.22) return 0;
-    if (Math.abs(target - next) < 0.02) return target;
-    return next;
+  // Estimate acceleration from successive GPS speeds, smoothed and clamped
+  // to what a car can actually do (about +9 MPH/s launching, -13 MPH/s
+  // braking hard), so one noisy fix cannot fling the prediction around.
+  function estimateAccel(prevAccel, prevSpd, spd, dtSec) {
+    if (prevSpd === null || !(dtSec > 0)) return 0;
+    if (spd === 0 && prevSpd < 2) return 0;
+    const raw = Math.max(-6, Math.min(4, (spd - prevSpd) / dtSec));
+    const alpha = 1 - Math.exp(-dtSec / 0.45);
+    return prevAccel + (raw - prevAccel) * alpha;
+  }
+
+  // Where the speed probably is right now, between GPS fixes: extrapolate
+  // along the estimated acceleration with a decaying horizon, so the
+  // prediction bridges the ~1s gap between fixes but asymptotes instead
+  // of running away if fixes stop arriving. Stopped stays exactly 0.
+  function predictSpeed(target, accel, ageSec) {
+    if (target <= 0) return 0;
+    const tau = 1.2;
+    const age = Math.max(0, ageSec || 0);
+    return Math.max(0, target + accel * tau * (1 - Math.exp(-age / tau)));
+  }
+
+  // One animation frame of needle physics: a slightly overdamped spring
+  // (omega 6 rad/s, zeta 1.05) pulling the needle toward the predicted
+  // speed. Unlike a plain exponential chase, the needle has velocity, so
+  // it cannot instantly change how fast it is sweeping when a new fix
+  // lands -- that velocity continuity is what makes a real gauge look
+  // universally smooth rising and falling. Sub-stepped so a long frame
+  // (tab jank) integrates stably. Settling snaps exactly; a stopped
+  // prediction under ~0.2 MPH reads exactly 0, no lingering 1.
+  function stepNeedle(pos, vel, predicted, dtSec) {
+    if (!(dtSec > 0)) return { pos: pos, vel: vel };
+    const omega = 6;
+    const zeta = 1.05;
+    const steps = Math.max(1, Math.ceil(dtSec / (1 / 240)));
+    const h = dtSec / steps;
+    for (let i = 0; i < steps; i++) {
+      vel += (omega * omega * (predicted - pos) - 2 * zeta * omega * vel) * h;
+      pos += vel * h;
+      if (pos < 0) { pos = 0; if (vel < 0) vel = 0; }
+    }
+    if (predicted === 0 && pos < 0.1) return { pos: 0, vel: 0 };
+    if (Math.abs(predicted - pos) < 0.02 && Math.abs(vel) < 0.02) {
+      return { pos: predicted, vel: 0 };
+    }
+    return { pos: pos, vel: vel };
+  }
+
+  function resetNeedle() {
+    targetMps = 0;
+    displayMps = 0;
+    displayVelMps2 = 0;
+    accelMps2 = 0;
+    prevRawSpd = null;
+    lastSpeedTs = null;
+    lastSpeedWallMs = null;
   }
 
   function animateNeedle(nowMs) {
@@ -372,9 +427,21 @@
     const dtSec = lastAnimMs === null ? 1 / 60 : Math.min(0.1, (nowMs - lastAnimMs) / 1000);
     lastAnimMs = nowMs;
     const showSpeed = hasFix && !locationDenied;
-    displayMps = showSpeed ? stepDisplay(displayMps, targetMps, dtSec) : 0;
+    if (showSpeed) {
+      const ageSec = lastSpeedWallMs === null ? 0 : (Date.now() - lastSpeedWallMs) / 1000;
+      const predicted = predictSpeed(targetMps, accelMps2, ageSec);
+      const next = stepNeedle(displayMps, displayVelMps2, predicted, dtSec);
+      displayMps = next.pos;
+      displayVelMps2 = next.vel;
+    } else {
+      displayMps = 0;
+      displayVelMps2 = 0;
+    }
     renderDial();
-    if (showSpeed && displayMps !== targetMps) {
+    // Keep animating while GPS is live: the predicted speed keeps moving
+    // between fixes, so stopping the loop at "display == target" is
+    // exactly what made the needle pause between readings.
+    if (showSpeed) {
       animFrame = requestAnimationFrame(animateNeedle);
     } else {
       lastAnimMs = null;
@@ -481,7 +548,7 @@
   }
 
   function setWaitingState(stateText, bannerText) {
-    if (!hasFix || locationDenied) { targetMps = 0; displayMps = 0; }
+    if (!hasFix || locationDenied) resetNeedle();
     $('gpsDot').className = 'dot warn';
     $('gpsState').textContent = stateText;
     if (bannerText) {
@@ -520,9 +587,7 @@
               locationDenied = false;
               hasFix = false;
               lastFix = null;
-              targetMps = 0;
-              displayMps = 0;
-              lastSpeedTs = null;
+              resetNeedle();
               if (gpsWatchId !== null) navigator.geolocation.clearWatch(gpsWatchId);
               gpsWatchId = null;
               startGPS();
@@ -566,8 +631,11 @@
         if (spd !== null) {
           if (spd < 0.4) spd = 0;
           const dtSpeed = lastSpeedTs === null ? null : (pos.timestamp - lastSpeedTs) / 1000;
+          accelMps2 = estimateAccel(accelMps2, prevRawSpd, spd, dtSpeed);
+          prevRawSpd = spd;
           targetMps = filterSpeed(targetMps, spd, dtSpeed);
           lastSpeedTs = pos.timestamp;
+          lastSpeedWallMs = Date.now();
           if (targetMps > maxMps) maxMps = targetMps;
           kickNeedle();
         }
@@ -605,9 +673,7 @@
     hasFix = false;
     locationDenied = false;
     lastFix = null;
-    targetMps = 0;
-    displayMps = 0;
-    lastSpeedTs = null;
+    resetNeedle();
     startGPS();
   };
 
@@ -641,6 +707,8 @@
     if (showSpeed && lastFix && Date.now() - lastFix.ts > 4000 &&
         targetMps > 0 && targetMps < 1.8) {
       targetMps = 0;
+      accelMps2 = 0;
+      prevRawSpd = 0;
       kickNeedle();
     }
     renderDial();
