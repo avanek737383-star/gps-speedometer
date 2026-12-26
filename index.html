@@ -105,14 +105,36 @@
       cursor: pointer;
       font-family: inherit;
       background: var(--panel2);
-      border: 1px solid var(--border);
+      border: 1.5px solid var(--accent);
       border-radius: 999px;
-      padding: 5px 14px;
-      font-size: 14px;
-      font-weight: 700;
+      padding: 7px 16px;
+      font-size: 15px;
+      font-weight: 800;
       color: #cbd5e1;
       font-variant-numeric: tabular-nums;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      box-shadow: 0 2px 10px rgba(2, 132, 199, 0.22);
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
     }
+    .alt-unit-pill:active { transform: scale(0.97); }
+    .alt-unit-pill:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    .alt-unit-swap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding-left: 9px;
+      border-left: 1px solid var(--border);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+    .alt-unit-swap svg { width: 15px; height: 15px; flex: none; }
     .stats-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -208,7 +230,7 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.7</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.8</span>
         <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
@@ -264,7 +286,7 @@
           </g>
         </svg>
 
-        <button type="button" class="alt-unit-pill" id="speedAlt" title="Tap to switch units" aria-label="Switch speed units">0 km/h</button>
+        <button type="button" class="alt-unit-pill" id="speedAlt" title="Tap to switch units" aria-label="0 km/h. Tap to switch speed units"><span id="speedAltValue">0 km/h</span><span class="alt-unit-swap" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4 3 8l4 4"/><path d="M3 8h14"/><path d="m17 20 4-4-4-4"/><path d="M21 16H7"/></svg>Tap to switch</span></button>
       </div>
 
       <div class="stats-grid" style="margin-top: 12px;">
@@ -460,11 +482,13 @@
     const g = $('dialTicks');
     g.innerHTML = '';
     const maxV = scaleMax();
-    const stepMinor = unit === 'mph' ? 2 : 5;
-    const stepMid = unit === 'mph' ? 10 : 10;
+    const stepMinor = unit === 'mph' ? 1 : 5;
+    const stepMid = unit === 'mph' ? 5 : 10;
     const stepMajor = unit === 'mph' ? 10 : 30;
 
     for (let v = 0; v <= maxV; v += stepMinor) {
+      // MPH: minor ticks every 2, plus the 5s (5, 15, 25...) as mid ticks.
+      if (unit === 'mph' && v % 2 !== 0 && v % 5 !== 0) continue;
       const frac = v / maxV;
       const deg = -135 + frac * 270;
       const rad = (deg - 90) * Math.PI / 180;
@@ -484,7 +508,7 @@
       line.setAttribute('x2', x2.toFixed(1));
       line.setAttribute('y2', y2.toFixed(1));
       line.setAttribute('stroke', '#0f172a');
-      line.setAttribute('stroke-width', isMajor ? '3.2' : (isMid ? '2.0' : '1.1'));
+      line.setAttribute('stroke-width', isMajor ? '3.2' : (isMid ? '2.2' : '1.1'));
       g.appendChild(line);
 
       if (isMajor || isMid) {
@@ -690,7 +714,8 @@
     const altUnit = unit === 'mph' ? 'km/h' : 'mph';
 
     $('dialDigital').textContent = String(Math.round(val));
-    $('speedAlt').textContent = `${Math.round(altVal)} ${altUnit}`;
+    $('speedAltValue').textContent = `${Math.round(altVal)} ${altUnit}`;
+    $('speedAlt').setAttribute('aria-label', `${Math.round(altVal)} ${altUnit}. Tap to switch speed units`);
 
     const frac = Math.max(0, Math.min(1, val / scaleMax()));
     const deg = -135 + frac * 270;
