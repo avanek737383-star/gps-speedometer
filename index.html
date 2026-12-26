@@ -208,7 +208,7 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.5</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.6</span>
         <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
@@ -318,7 +318,14 @@
   let gpsWatchId = null;
   let speedCap = 0;
 
-  let smoothMps = 0;
+  // targetMps is the latest GPS-derived speed; displayMps is what the needle
+  // and digital readout show, animated toward the target every frame so the
+  // needle flows like a real gauge instead of jumping once per GPS fix.
+  let targetMps = 0;
+  let displayMps = 0;
+  let lastSpeedTs = null;
+  let animFrame = null;
+  let lastAnimMs = null;
   let maxMps = 0;
   let distM = 0;
   let tripStartMs = Date.now();
@@ -334,6 +341,52 @@
   function toUnit(mps) { return unit === 'mph' ? mps * 2.236936 : mps * 3.6; }
   function uLabel() { return unit === 'mph' ? 'MPH' : 'KM/H'; }
   function scaleMax() { return unit === 'mph' ? 90 : 150; }
+
+  // Filter one GPS speed reading into the target. Time-based (not per-fix),
+  // so a sparse fix after a gap counts for the time that actually passed.
+  // A stopped reading is exactly 0 right away: the old per-fix average
+  // decayed 3 -> 2 -> 1 -> 0 over several seconds after the car had stopped.
+  function filterSpeed(prev, spd, dtSec) {
+    if (spd === 0) return 0;
+    if (prev === 0 || !(dtSec > 0)) return spd;
+    const alpha = 1 - Math.exp(-dtSec / 0.45);
+    return prev + (spd - prev) * alpha;
+  }
+
+  // One animation frame of needle travel toward the target: exponential
+  // approach, frame-rate independent. Fast enough to feel live (about 95%
+  // of the way in well under a second), smooth enough to flow through the
+  // values in between. Settling snaps exactly, and under 0.5 MPH with a
+  // stopped target reads exactly 0 instead of lingering at 1.
+  function stepDisplay(display, target, dtSec) {
+    if (!(dtSec > 0)) return display;
+    const tau = target === 0 ? 0.14 : (target > display ? 0.22 : 0.18);
+    const next = display + (target - display) * (1 - Math.exp(-dtSec / tau));
+    if (target === 0 && next < 0.22) return 0;
+    if (Math.abs(target - next) < 0.02) return target;
+    return next;
+  }
+
+  function animateNeedle(nowMs) {
+    animFrame = null;
+    const dtSec = lastAnimMs === null ? 1 / 60 : Math.min(0.1, (nowMs - lastAnimMs) / 1000);
+    lastAnimMs = nowMs;
+    const showSpeed = hasFix && !locationDenied;
+    displayMps = showSpeed ? stepDisplay(displayMps, targetMps, dtSec) : 0;
+    renderDial();
+    if (showSpeed && displayMps !== targetMps) {
+      animFrame = requestAnimationFrame(animateNeedle);
+    } else {
+      lastAnimMs = null;
+    }
+  }
+
+  function kickNeedle() {
+    if (animFrame === null) {
+      lastAnimMs = null;
+      animFrame = requestAnimationFrame(animateNeedle);
+    }
+  }
 
   // Build Auto Meter Phantom-style ticks (-135 deg to +135 deg from 12 o'clock)
   function buildDial() {
@@ -428,7 +481,7 @@
   }
 
   function setWaitingState(stateText, bannerText) {
-    if (!hasFix || locationDenied) smoothMps = 0;
+    if (!hasFix || locationDenied) { targetMps = 0; displayMps = 0; }
     $('gpsDot').className = 'dot warn';
     $('gpsState').textContent = stateText;
     if (bannerText) {
@@ -467,7 +520,9 @@
               locationDenied = false;
               hasFix = false;
               lastFix = null;
-              smoothMps = 0;
+              targetMps = 0;
+              displayMps = 0;
+              lastSpeedTs = null;
               if (gpsWatchId !== null) navigator.geolocation.clearWatch(gpsWatchId);
               gpsWatchId = null;
               startGPS();
@@ -510,8 +565,11 @@
         }
         if (spd !== null) {
           if (spd < 0.4) spd = 0;
-          smoothMps = smoothMps === 0 ? spd : smoothMps * 0.6 + spd * 0.4;
-          if (smoothMps > maxMps) maxMps = smoothMps;
+          const dtSpeed = lastSpeedTs === null ? null : (pos.timestamp - lastSpeedTs) / 1000;
+          targetMps = filterSpeed(targetMps, spd, dtSpeed);
+          lastSpeedTs = pos.timestamp;
+          if (targetMps > maxMps) maxMps = targetMps;
+          kickNeedle();
         }
         $('gpsDot').className = 'dot live';
         $('gpsState').textContent = 'GPS Active';
@@ -535,7 +593,7 @@
           render();
         }
       },
-      { enableHighAccuracy: true, maximumAge: 300, timeout: 10000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
     );
   }
 
@@ -547,7 +605,9 @@
     hasFix = false;
     locationDenied = false;
     lastFix = null;
-    smoothMps = 0;
+    targetMps = 0;
+    displayMps = 0;
+    lastSpeedTs = null;
     startGPS();
   };
 
@@ -557,14 +617,33 @@
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
-  function render() {
+  function renderDial() {
     const showSpeed = hasFix && !locationDenied;
-    const val = showSpeed ? toUnit(smoothMps) : 0;
-    const altVal = showSpeed ? (unit === 'mph' ? smoothMps * 3.6 : smoothMps * 2.236936) : 0;
+    const val = showSpeed ? toUnit(displayMps) : 0;
+    const altVal = showSpeed ? (unit === 'mph' ? displayMps * 3.6 : displayMps * 2.236936) : 0;
     const altUnit = unit === 'mph' ? 'km/h' : 'mph';
 
     $('dialDigital').textContent = String(Math.round(val));
     $('speedAlt').textContent = `${Math.round(altVal)} ${altUnit}`;
+
+    const frac = Math.max(0, Math.min(1, val / scaleMax()));
+    const deg = -135 + frac * 270;
+    $('needle').setAttribute('transform', `rotate(${deg.toFixed(1)} 150 150)`);
+
+    const over = showSpeed && speedCap > 0 && val > speedCap;
+    document.body.classList.toggle('overspeed', over);
+  }
+
+  function render() {
+    const showSpeed = hasFix && !locationDenied;
+    // Phones can throttle GPS fixes once stationary; a crawl-speed reading
+    // with no fix for several seconds is a stopped car, not a frozen 3 MPH.
+    if (showSpeed && lastFix && Date.now() - lastFix.ts > 4000 &&
+        targetMps > 0 && targetMps < 1.8) {
+      targetMps = 0;
+      kickNeedle();
+    }
+    renderDial();
 
     const stale = showSpeed && !!lastFix && (Date.now() - lastFix.ts > 5000);
     document.body.classList.toggle('stale', stale);
@@ -576,13 +655,6 @@
       $('gpsState').textContent = 'GPS Active';
       $('gpsDot').className = 'dot live';
     }
-    const frac = Math.max(0, Math.min(1, val / scaleMax()));
-    const deg = -135 + frac * 270;
-    $('needle').setAttribute('transform', `rotate(${deg.toFixed(1)} 150 150)`);
-
-    const over = showSpeed && speedCap > 0 && val > speedCap;
-    document.body.classList.toggle('overspeed', over);
-
     $('stAcc').textContent = showSpeed && accM !== null
       ? (unit === 'mph' ? `±${Math.round(accM * 3.28084)} ft` : `±${Math.round(accM)} m`)
       : '--';
