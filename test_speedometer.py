@@ -112,5 +112,5 @@ assert "Tap to switch speed units" in s and ".alt-unit-pill:active" in s
 print("ok v1.1.9 mph-5s unit-toggle-affordance")
 
 # v1.1.9: synced Jukebox mini-player under the dial.
-assert "id="juke"" in s and "/api/jukebox/api/playback" in s
+assert 'id="juke"' in s and "/api/jukebox/api/playback" in s
 print("ok v1.1.9 jukebox mini-player")
