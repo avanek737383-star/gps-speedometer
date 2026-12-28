@@ -3,6 +3,8 @@
 
 import json
 import os
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = "127.0.0.1"
@@ -44,7 +46,47 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _proxy_jukebox(self):
+        rest = self.path[len("/api/jukebox"):]
+        body = None
+        if self.command == "POST":
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length) if length else b"{}"
+        headers = {"Content-Type": "application/json"} if body else {}
+        if self.headers.get("Range"):
+            headers["Range"] = self.headers["Range"]
+        req = urllib.request.Request("http://127.0.0.1:8116" + rest,
+                                     data=body, headers=headers,
+                                     method=self.command)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+                self.send_response(resp.status)
+                self.send_header("Content-Type",
+                                 resp.headers.get("Content-Type",
+                                                  "application/json"))
+                self.send_header("Content-Length", str(len(data)))
+                for h in ("Content-Range", "Accept-Ranges"):
+                    if resp.headers.get(h):
+                        self.send_header(h, resp.headers[h])
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+        except urllib.error.HTTPError as e:
+            self._send(e.code, "application/json", e.read())
+        except OSError:
+            self._send(502, "application/json",
+                       json.dumps({"error": "jukebox unavailable"}))
+
+    def do_POST(self):
+        if self.path.startswith("/api/jukebox/"):
+            self._proxy_jukebox()
+        else:
+            self._send(404, "text/plain; charset=utf-8", "Not Found")
+
     def do_GET(self):
+        if self.path.startswith("/api/jukebox/"):
+            return self._proxy_jukebox()
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             with open(os.path.join(BASE_DIR, "index.html"), "rb") as f:

@@ -201,6 +201,22 @@
       text-align: center;
       cursor: pointer;
     }
+    /* ONEFIVE Jukebox mini-player (v1.1.9): mirrors the dedicated
+       app via shared playback state; under the dial in both units. */
+    #juke { display:flex; align-items:center; gap:12px; margin-top:12px;
+      background:var(--panel); border:1px solid var(--border);
+      border-radius:16px; padding:8px 12px 8px 8px; }
+    #juke img { width:48px; height:48px; border-radius:12px;
+      object-fit:cover; background:var(--panel2); flex:none; }
+    #juketitle { flex:1; min-width:0; }
+    #juketitle b { display:block; font-size:15px; white-space:nowrap;
+      overflow:hidden; text-overflow:ellipsis; }
+    #juketitle span { display:block; font-size:12px; color:var(--muted);
+      white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .jbtn { border:0; background:var(--panel2); color:var(--text);
+      width:44px; height:44px; border-radius:50%; font-size:18px;
+      cursor:pointer; flex:none; }
+    .jbtn:active { transform:scale(.88); }
     @media (max-width: 520px) {
       .stats-grid { grid-template-columns: repeat(2, 1fr); }
     }
@@ -230,7 +246,7 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.8</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.9</span>
         <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
@@ -289,6 +305,14 @@
         <button type="button" class="alt-unit-pill" id="speedAlt" title="Tap to switch units" aria-label="0 km/h. Tap to switch speed units"><span id="speedAltValue">0 km/h</span><span class="alt-unit-swap" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4 3 8l4 4"/><path d="M3 8h14"/><path d="m17 20 4-4-4-4"/><path d="M21 16H7"/></svg>Tap to switch</span></button>
       </div>
 
+      <div id="juke">
+        <img id="jukeart" alt="">
+        <div id="juketitle"><b>ONEFIVE Jukebox</b><span>Tap play — synced with the Jukebox app</span></div>
+        <button class="jbtn" id="jukeprev" aria-label="Previous">⏮</button>
+        <button class="jbtn" id="jukeplay" aria-label="Play or pause">▶</button>
+        <button class="jbtn" id="jukenext" aria-label="Next">⏭</button>
+      </div>
+      <audio id="juke-audio" preload="none"></audio>
       <div class="stats-grid" style="margin-top: 12px;">
         <div class="stat">
           <div class="stat-k">GPS Accuracy</div>
@@ -770,6 +794,186 @@
   startGPS();
   setInterval(render, 1000);
 })();
+</script>
+<script>
+const $ = id => document.getElementById(id);
+// ---------- jukebox mini-player ----------
+// v1.0.1 shared playback (Andrew Dec 27 2026): the mini-player used
+// to run its own random queue, so it never matched the dedicated
+// Jukebox app. Now the playing surface reports now-playing to the
+// Jukebox server; Maps mirrors it (title/art/playing/position) and
+// its buttons send remote commands to that surface -- no double
+// audio. Only when nothing fresh is playing does Maps take over
+// locally, continuing the same track/queue where it left off.
+const audio = $('juke-audio');
+let queue = [], qIndex = -1, jukeStarted = false;
+let shared = null, sharedFresh = false; // last server snapshot
+const mapsSession = 'speedo-' + Math.random().toString(36).slice(2, 10);
+let localTrack = null, cmdSeq = 0;
+
+function fmtClock(s) {
+  if (!isFinite(s) || s == null) return '';
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) +
+    ':' + String(ss).padStart(2, '0');
+}
+function paintJuke(title, sub, artId, playing) {
+  $('juketitle').querySelector('b').textContent = title;
+  $('juketitle').querySelector('span').textContent = sub;
+  if (artId) $('jukeart').src = '/api/jukebox/api/art/' + artId;
+  $('jukeplay').textContent = playing ? '⏸' : '▶';
+}
+function reportLocal() {
+  if (!localTrack) return;
+  fetch('/api/jukebox/api/playback', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: mapsSession,
+      track: { id: localTrack.id, title: localTrack.title,
+        artist: localTrack.artist, album: localTrack.album,
+        filename: localTrack.filename },
+      playing: !audio.paused && !audio.ended,
+      position: audio.currentTime || 0,
+      duration: (isFinite(audio.duration) && audio.duration) ||
+        localTrack.duration || 0,
+      queue: queue.map(x => x.id || x), queue_pos: qIndex }) }).catch(() => {});
+}
+setInterval(() => { if (jukeStarted) reportLocal(); }, 2000);
+async function pollShared() {
+  try {
+    const r = await fetch('/api/jukebox/api/playback');
+    const d = await r.json();
+    shared = d.state; sharedFresh = !!d.fresh;
+    if (shared && shared.source !== mapsSession) {
+      const tr = shared.track || {};
+      const where = sharedFresh
+        ? (shared.playing ? 'Playing in Jukebox' : 'Paused in Jukebox')
+        : 'Last played in Jukebox';
+      const clock = shared.duration
+        ? ' · ' + fmtClock(shared.position) + ' / ' + fmtClock(shared.duration)
+        : '';
+      paintJuke(tr.title || tr.filename || 'ONEFIVE Jukebox',
+        [tr.artist, tr.album].filter(Boolean).join(' · ') +
+          ((tr.artist || tr.album) ? ' · ' : '') + where + clock,
+        tr.id, sharedFresh && shared.playing);
+      if (!jukeStarted) return;
+    }
+    // Commands aimed at Maps while it is the local owner.
+    if (jukeStarted) {
+      const cr = await fetch('/api/jukebox/api/playback/commands?since=' +
+        cmdSeq + '&target=' + encodeURIComponent(mapsSession));
+      const cd = await cr.json();
+      cmdSeq = Math.max(cmdSeq, cd.seq || 0);
+      for (const c of (cd.commands || [])) {
+        if (c.action === 'toggle' || c.action === 'play' ||
+            c.action === 'pause') toggleLocal(c.action);
+        else if (c.action === 'next') nextTrack();
+        else if (c.action === 'prev') prevTrack();
+      }
+    }
+  } catch (e) { /* mirror is best-effort; local play still works */ }
+}
+setInterval(pollShared, 2000);
+async function sendCommand(action) {
+  await fetch('/api/jukebox/api/playback/command', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, target: shared.source }) });
+  setTimeout(pollShared, 600); setTimeout(pollShared, 1600);
+}
+const remoteActive = () => shared && sharedFresh &&
+  shared.source !== mapsSession;
+async function fetchTracks() {
+  const offset = Math.floor(Math.random() * 5000);
+  const r = await fetch('/api/jukebox/api/tracks?limit=60&offset=' + offset);
+  const d = await r.json();
+  if (!r.ok || !d.tracks || !d.tracks.length) throw new Error(d.detail || 'no tracks');
+  return d.tracks.sort(() => Math.random() - 0.5);
+}
+async function playTrack(t, seekTo) {
+  localTrack = t; jukeStarted = true;
+  audio.src = '/api/jukebox/api/stream/' + t.id;
+  paintJuke(t.title || t.filename,
+    [t.artist, t.album].filter(Boolean).join(' · ') || 'ONEFIVE Jukebox',
+    t.id, true);
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: t.title || t.filename, artist: t.artist || '', album: t.album || '',
+      artwork: [{ src: location.origin + '/api/jukebox/api/art/' + t.id }] });
+    navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
+    navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
+  }
+  if (seekTo > 1) audio.addEventListener('loadedmetadata',
+    function seekOnce() { audio.removeEventListener('loadedmetadata', seekOnce);
+      try { audio.currentTime = seekTo; } catch (e) {} });
+  try { await audio.play(); $('jukeplay').textContent = '⏸'; reportLocal(); }
+  catch (e) { $('jukeplay').textContent = '▶';
+     }
+}
+async function trackById(id) {
+  const r = await fetch('/api/jukebox/api/track/' + id);
+  if (!r.ok) throw new Error('track unavailable');
+  return r.json();
+}
+// Take over a stale shared queue locally (same songs, same spot).
+async function adoptShared(delta) {
+  const ids = (shared.queue && shared.queue.length)
+    ? shared.queue : [shared.track.id];
+  let pos = (shared.queue_pos || 0) + delta;
+  pos = ((pos % ids.length) + ids.length) % ids.length;
+  queue = ids.map(id => ({ id })); qIndex = pos;
+  const t = await trackById(ids[pos]);
+  queue[pos] = t;
+  await playTrack(t, delta === 0 ? shared.position : 0);
+}
+async function nextTrack() {
+  try {
+    if (qIndex + 1 >= queue.length) { queue = queue.concat(await fetchTracks()); }
+    qIndex++;
+    const item = queue[qIndex];
+    await playTrack(item.title || item.filename ? item : await trackById(item.id));
+  } catch (e) {  }
+}
+async function prevTrack() {
+  if (audio.currentTime > 3 && jukeStarted) { audio.currentTime = 0; return; }
+  if (qIndex > 0) { qIndex--;
+    const item = queue[qIndex];
+    await playTrack(item.title || item.filename ? item : await trackById(item.id)); }
+}
+function toggleLocal(action) {
+  if (action === 'play' && !audio.paused) return;
+  if (action === 'pause' && audio.paused) return;
+  if (audio.paused) { audio.play().catch(() => {});
+    $('jukeplay').textContent = '⏸'; }
+  else { audio.pause(); $('jukeplay').textContent = '▶'; }
+  setTimeout(reportLocal, 80);
+}
+$('jukenext').onclick = async () => {
+  if (remoteActive()) return sendCommand('next');
+  if (!jukeStarted && shared) return adoptShared(1).catch(e =>
+    console.warn('jukebox unavailable',e.message));
+  nextTrack();
+};
+$('jukeprev').onclick = async () => {
+  if (remoteActive()) return sendCommand('prev');
+  if (!jukeStarted && shared) return adoptShared(-1).catch(e =>
+    console.warn('jukebox unavailable',e.message));
+  prevTrack();
+};
+$('jukeplay').onclick = async () => {
+  if (remoteActive()) return sendCommand('toggle');
+  if (!jukeStarted) {
+    if (shared) return adoptShared(0).catch(e =>
+      console.warn('jukebox unavailable',e.message));
+    jukeStarted = true; await nextTrack(); return;
+  }
+  toggleLocal('toggle');
+};
+audio.addEventListener('ended', () => { if (jukeStarted) nextTrack(); });
+audio.addEventListener('error', () => { if (jukeStarted) $('jukeplay').textContent = '▶'; });
+['play','pause','seeked'].forEach(ev =>
+  audio.addEventListener(ev, () => setTimeout(reportLocal, 60)));
+pollShared();
+
 </script>
 </body>
 </html>
