@@ -246,7 +246,7 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.9</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.10</span>
         <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
@@ -511,8 +511,9 @@
     const stepMajor = unit === 'mph' ? 10 : 30;
 
     for (let v = 0; v <= maxV; v += stepMinor) {
-      // MPH: minor ticks every 2, plus the 5s (5, 15, 25...) as mid ticks.
-      if (unit === 'mph' && v % 2 !== 0 && v % 5 !== 0) continue;
+      // Equal angular spacing: a tick at every minor step (1 mph / 5 km/h),
+      // so small ticks sit evenly between mid (5s) and major (10s) ticks.
+      // (v1.1.9 skipped odd mph except the 5s, giving uneven 2-2-1 gaps.)
       const frac = v / maxV;
       const deg = -135 + frac * 270;
       const rad = (deg - 90) * Math.PI / 180;
