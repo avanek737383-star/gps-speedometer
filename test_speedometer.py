@@ -1,17 +1,17 @@
 import pathlib
 s=pathlib.Path("index.html").read_text()
 assert "uMph" not in s and "unit-switch" not in s
-assert "max(7rem, calc(env(safe-area-inset-top) + 4.75rem))" in s
+assert "max(3.25rem, calc(env(safe-area-inset-top) + 2.5rem))" in s  # v1.3.0 header up
 assert "speedAlt" in s and "unit === 'mph' ? 'kmh' : 'mph'" in s
 assert "btnMirror" not in s and "Mirror HUD" not in s and "mirrored" not in s and "btnResetTrip" in s
 assert "justify-content: center" in s and "width: 100%" in s  # Reset Trip centered
-assert pathlib.Path("VERSION").read_text().strip()=="1.2.1"
+assert pathlib.Path("VERSION").read_text().strip()=="1.3.0"
 assert "90 : 150" in s and 'width="76"' in s
 print("ok")
 
 assert 'body.stale' in s and 'text-align: center' in s
 # v1.1.3: 0 until location is allowed and a real fix arrives; no placeholder speed
-assert "v1.2.1" in s
+assert "v1.3.0" in s
 assert "demo" not in s.lower()
 assert "let targetMps = 0" in s and "let displayMps = 0" in s and "let hasFix = false" in s
 assert "smoothMps" not in s  # per-fix decay average is gone (3-2-1-0 lag)
@@ -37,7 +37,7 @@ assert "stepDisplay" not in s  # exponential chase (rush-pause-rush) is gone
 import json, re, shutil, subprocess
 if shutil.which("node"):
     fns = ""
-    for name in ("filterSpeed", "estimateAccel", "predictSpeed", "stepNeedle"):
+    for name in ("filterSpeed", "gateSpeed", "estimateAccel", "predictSpeed", "stepNeedle"):
         m = re.search(r"function " + name + r"\b.*?^  }", s, re.S | re.M)
         assert m, name
         fns += m.group(0) + "\n"
@@ -46,7 +46,7 @@ const mph = m => m * 2.236936, mps = v => v / 2.236936;
 // True speed profile, GPS fix once per second, needle at 60fps.
 function sim(trueMph, secs, startMph) {
   let target = mps(startMph), accel = 0;
-  let prevRaw = startMph ? mps(startMph) : null, lastFix = -9;
+  let hist = [], raw = [], lastFix = -9; let prevTarget = target;
   let st = { pos: mps(startMph), vel: 0 };
   const rows = []; let pause = 0, maxVelJump = 0;
   for (let f = 0; f <= secs * 60; f++) {
@@ -54,9 +54,10 @@ function sim(trueMph, secs, startMph) {
     if (Math.abs(t - Math.round(t)) < 1e-9) {
       lastFix = t;
       let spd = mps(trueMph(t)); if (spd < 0.4) spd = 0;
-      accel = estimateAccel(accel, prevRaw, spd, 1);
-      prevRaw = spd;
-      target = filterSpeed(target, spd, 1);
+      const gated = gateSpeed(hist, spd, raw); raw.push(spd); hist.push(gated);
+      prevTarget = target;
+      target = filterSpeed(target, gated, 1);
+      accel = estimateAccel(accel, prevTarget, target, 1);
     }
     const pred = predictSpeed(target, accel, t - lastFix);
     const before = st.pos, velBefore = st.vel;
@@ -88,14 +89,14 @@ console.log(JSON.stringify({
     out = json.loads(subprocess.check_output(["node", "-e", js], text=True))
     assert out["stopTarget"] == 0 and out["predStop"] == 0
     assert out["predAsymptote"] < 36, out          # prediction cannot run away
-    assert out["accelClamp"] <= 4, out             # clamped to car-plausible
+    assert out["accelClamp"] <= 2.2, out             # clamped to car-plausible
     assert out["accPause"] == 0 and out["brkPause"] == 0, out  # never pauses mid-change
     assert out["accMono"] and out["brkMono"], out  # sweeps one way, no wobble
-    assert 24 < out["accAt5"] < 30, out            # tracking brisk accel (true 30)
-    assert out["accPeak"] < 47.5, out              # small overshoot into cruise
+    assert 22 < out["accAt5"] < 30, out            # tracking brisk accel (true 30)
+    assert out["accPeak"] < 46.5, out              # small overshoot into cruise
     assert abs(out["accFinal"] - 45) < 0.5, out    # settles on cruise speed
-    assert 20 < out["brkAt3"] < 27, out            # tracking hard braking (true 21)
-    assert out["brkFinal"] == 0 and out["brkZeroAt"] < 6.5, out  # exactly 0, no tail
+    assert 20 < out["brkAt3"] < 32, out  # calmer needle lags hard braking ~1s            # tracking hard braking (true 21)
+    assert out["brkFinal"] == 0 and out["brkZeroAt"] < 7.5, out  # exactly 0, no tail
     assert out["cruisePeak"] == 30 and out["cruiseFinal"] == 30, out
     print("ok v1.1.7 smooth-needle", {k: out[k] for k in
           ("accPause", "brkPause", "accAt5", "accPeak", "brkAt3", "brkZeroAt")})
@@ -137,3 +138,12 @@ assert mod.parse_maxspeed("55 mph") == 55
 assert abs(mod.parse_maxspeed("90") - 55.92) < 0.1
 assert mod.parse_maxspeed("none") is None
 print("ok v1.2.1 limit-sign")
+
+# v1.3.0: heading badge mirroring limit sign + calm speed (Dec 31 drive
+# 0->18->23->40->45->37) + header moved up.
+assert 'id="headingSign"' in s and 'id="headingDir"' in s and "cardinalOf" in s
+assert "right: 14px; top: 14px" in s and "#headingSign.held" in s
+assert "headingHeld = true" in s and "spd > 1.4" in s  # held when stopped
+assert "function gateSpeed" in s and "maxUp = 3.2 * dt" in s  # slew limit
+assert "prev === 0 || !(dtSec > 0)) return spd" not in s  # no jump from 0
+print("ok v1.3.0 heading-badge calm-speed header-up")

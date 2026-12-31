@@ -40,10 +40,10 @@
     .wrap {
       max-width: 760px;
       margin: 0 auto;
-      padding: max(7rem, calc(env(safe-area-inset-top) + 4.75rem)) 14px max(18px, env(safe-area-inset-bottom));
+      padding: max(3.25rem, calc(env(safe-area-inset-top) + 2.5rem)) 14px max(18px, env(safe-area-inset-bottom)); /* v1.3.0 header up near Awake line (was 7rem) */
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
     }
     .topbar {
       display: flex;
@@ -114,6 +114,18 @@
     }
     #limitSign.stale { opacity: .45; }
     #limitSign.over { border-color: #dc2626; color: #dc2626; }
+    /* Heading badge (v1.3.0): mirrors the limit sign, upper-right.
+       Cardinal big, degrees small; held (dimmed) when stopped. */
+    #headingSign {
+      position: absolute; right: 14px; top: 14px; z-index: 2;
+      width: 58px; height: 58px; border-radius: 14px;
+      background: #fff; color: #111; border: 3px solid #111;
+      display: none; flex-direction: column; align-items: center; justify-content: center;
+      line-height: 1.05; box-shadow: 0 4px 14px rgba(0,0,0,.35);
+    }
+    #headingSign .hdir { font-size: 24px; font-weight: 900; }
+    #headingSign .hdeg { font-size: 11px; font-weight: 800; color: #444; font-variant-numeric: tabular-nums; }
+    #headingSign.held { opacity: .55; }
     .alt-unit-pill {
       cursor: pointer;
       font-family: inherit;
@@ -259,7 +271,7 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.2.1</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.3.0</span>
         <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
@@ -272,6 +284,7 @@
     <div class="hud-main">
       <div class="dial-card">
         <div id="limitSign" role="img" aria-label="Speed limit unknown"></div>
+        <div id="headingSign" role="img" aria-label="Heading unknown"><span class="hdir" id="headingDir">--</span><span class="hdeg" id="headingDegTxt"></span></div>
         <svg class="dial" viewBox="0 0 300 300">
           <defs>
             <linearGradient id="bezelGrad" x1="0" y1="0" x2="1" y2="1">
@@ -403,6 +416,9 @@
   let lastFix = null;
   let accM = null;
   let headingDeg = null;
+  let headingHeld = false; // true when showing last moving heading at a stop
+  let speedHist = []; // last gated GPS speeds for outlier gate
+  let rawHist = []; // last raw GPS speeds (regime-change escape)
   let altM = null;
   // No fix yet (permission pending/denied, or GPS not acquired) means speed is
   // exactly 0. There is no placeholder/default speed; only a real GPS fix moves this.
@@ -419,10 +435,47 @@
   // A stopped reading is exactly 0 right away: the old per-fix average
   // decayed 3 -> 2 -> 1 -> 0 over several seconds after the car had stopped.
   function filterSpeed(prev, spd, dtSec) {
-    if (spd === 0) return 0;
-    if (prev === 0 || !(dtSec > 0)) return spd;
-    const alpha = 1 - Math.exp(-dtSec / 0.3);
-    return prev + (spd - prev) * alpha;
+    // v1.3.0 (Dec 31 drive: 0->18->23->40->45->37 in seconds): the old
+    // tau=0.3 EMA at 1 Hz was 96% raw GPS, and prev==0 jumped straight
+    // to the reading. Now a slower EMA (tau 0.55 s) PLUS a plausible-
+    // acceleration slew limit on the target itself, so no single fix
+    // can move the needle faster than a car can actually accelerate.
+    const dt = dtSec > 0 ? Math.min(dtSec, 3) : 1;
+    if (spd === 0 && prev < 2.5) return 0; // genuinely stopped: exact 0
+    const alpha = 1 - Math.exp(-dt / 0.55);
+    let next = prev + (spd - prev) * alpha;
+    const maxUp = 3.2 * dt, maxDown = 4.2 * dt; // ~7 / ~9.4 MPH per sec
+    next = Math.max(prev - maxDown, Math.min(prev + maxUp, next));
+    return Math.max(0, next);
+  }
+
+  // Median outlier gate: a raw fix far from the median of the last
+  // three is GPS noise (multipath spike/dropout), not the car. In a
+  // steady ramp the raw value passes through untouched (no median lag);
+  // only spikes get replaced by the median.
+  function gateSpeed(hist, spd, rawHist) {
+    if (!hist || hist.length < 2) return spd;
+    // Trend-aware: during a real ramp each fix is legitimately far
+    // from the last median, so compare against where the recent trend
+    // says speed should be. Only a fix that breaks the trend by
+    // >~6 MPH in one second is treated as a GPS spike/dropout.
+    const last = hist[hist.length - 1], prev = hist[hist.length - 2];
+    const trend = Math.max(-3, Math.min(3, last - prev));
+    const expected = Math.max(0, last + trend);
+    if (Math.abs(spd - expected) <= 2.6) return spd;
+    // Regime-change escape: two consecutive raw fixes that agree with
+    // each other but both break from the gated history are the car
+    // really doing something new, not noise -- accept, or the gate
+    // would hold a stale speed forever.
+    if (rawHist && rawHist.length) {
+      const lastRaw = rawHist[rawHist.length - 1];
+      if (Math.abs(spd - lastRaw) <= 3.2 &&
+          Math.abs(lastRaw - last) > 2.6 &&
+          Math.sign(spd - last) === Math.sign(lastRaw - last)) return spd;
+    }
+    // Hold the last good value on a spike -- never extrapolate the
+    // trend into the history, or a flattening cruise would run away.
+    return Math.max(0, last);
   }
 
   // Estimate acceleration from successive GPS speeds, smoothed and clamped
@@ -431,8 +484,8 @@
   function estimateAccel(prevAccel, prevSpd, spd, dtSec) {
     if (prevSpd === null || !(dtSec > 0)) return 0;
     if (spd === 0 && prevSpd < 2) return 0;
-    const raw = Math.max(-6, Math.min(4, (spd - prevSpd) / dtSec));
-    const alpha = 1 - Math.exp(-dtSec / 0.45);
+    const raw = Math.max(-3.2, Math.min(2.2, (spd - prevSpd) / dtSec));
+    const alpha = 1 - Math.exp(-dtSec / 0.7);
     return prevAccel + (raw - prevAccel) * alpha;
   }
 
@@ -442,9 +495,13 @@
   // of running away if fixes stop arriving. Stopped stays exactly 0.
   function predictSpeed(target, accel, ageSec) {
     if (target <= 0) return 0;
-    const tau = 1.2;
+    // v1.3.0: prediction may only bridge the ~1 s fix gap, capped at
+    // +-2.0 m/s (~4.5 MPH). The old tau=1.2 horizon with accel up to
+    // 4 m/s2 overshot ~11 MPH between fixes, then snapped back.
+    const tau = 0.8;
     const age = Math.max(0, ageSec || 0);
-    return Math.max(0, target + accel * tau * (1 - Math.exp(-age / tau)));
+    const extra = Math.max(-2.0, Math.min(2.0, accel * tau * (1 - Math.exp(-age / tau))));
+    return Math.max(0, target + extra);
   }
 
   // One animation frame of needle physics: a slightly overdamped spring
@@ -457,12 +514,13 @@
   // prediction under ~0.2 MPH reads exactly 0, no lingering 1.
   function stepNeedle(pos, vel, predicted, dtSec) {
     if (!(dtSec > 0)) return { pos: pos, vel: vel };
-    const omega = 6;
+    const omega = 4.2; // v1.3.0 was 6: needle chased every fix
     const zeta = 1.05;
     const steps = Math.max(1, Math.ceil(dtSec / (1 / 240)));
     const h = dtSec / steps;
     for (let i = 0; i < steps; i++) {
       vel += (omega * omega * (predicted - pos) - 2 * zeta * omega * vel) * h;
+      vel = Math.max(-3.6, Math.min(3.6, vel)); // needle slew <= ~8 MPH/s
       pos += vel * h;
       if (pos < 0) { pos = 0; if (vel < 0) vel = 0; }
     }
@@ -479,6 +537,8 @@
     displayVelMps2 = 0;
     accelMps2 = 0;
     prevRawSpd = null;
+    speedHist = [];
+    rawHist = [];
     lastSpeedTs = null;
     lastSpeedWallMs = null;
   }
@@ -713,6 +773,20 @@
     const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
     return `${dirs[Math.round(deg / 45) % 8]} ${Math.round(deg)}°`;
   }
+  function cardinalOf(deg) {
+    const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+    return dirs[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
+  }
+  function renderHeading() {
+    const sign = $('headingSign');
+    if (headingDeg === null || !hasFix || locationDenied) { sign.style.display = 'none'; return; }
+    $('headingDir').textContent = cardinalOf(headingDeg);
+    $('headingDegTxt').textContent = Math.round(((headingDeg % 360) + 360) % 360) + '°';
+    sign.style.display = 'flex';
+    sign.classList.toggle('held', headingHeld);
+    sign.setAttribute('aria-label', 'Heading ' + cardinalOf(headingDeg) +
+      (headingHeld ? ' (held while stopped)' : ''));
+  }
 
   function setWaitingState(stateText, bannerText) {
     if (!hasFix || locationDenied) resetNeedle();
@@ -793,14 +867,23 @@
         }
         lastFix = { lat: c.latitude, lon: c.longitude, ts: pos.timestamp, acc: c.accuracy };
         if (typeof c.heading === 'number' && !Number.isNaN(c.heading) && c.heading >= 0) {
-          headingDeg = c.heading;
+          // GPS heading is noise at a standstill: only trust it while
+          // actually moving, otherwise HOLD the last moving heading.
+          if (spd !== null && spd > 1.4) { headingDeg = c.heading; headingHeld = false; }
+          else if (headingDeg !== null) headingHeld = true;
         }
         if (spd !== null) {
           if (spd < 0.4) spd = 0;
           const dtSpeed = lastSpeedTs === null ? null : (pos.timestamp - lastSpeedTs) / 1000;
-          accelMps2 = estimateAccel(accelMps2, prevRawSpd, spd, dtSpeed);
+          const gated = gateSpeed(speedHist, spd, rawHist);
+          rawHist.push(spd); if (rawHist.length > 5) rawHist.shift();
+          speedHist.push(gated); // gated, so a spike cannot poison the trend if (speedHist.length > 5) speedHist.shift();
+          const prevTarget = targetMps;
+          targetMps = filterSpeed(targetMps, gated, dtSpeed);
+          // Accel from the FILTERED target, not raw fixes (raw deltas
+          // are mostly GPS noise and fed the prediction overshoot).
+          accelMps2 = estimateAccel(accelMps2, prevTarget, targetMps, dtSpeed);
           prevRawSpd = spd;
-          targetMps = filterSpeed(targetMps, spd, dtSpeed);
           lastSpeedTs = pos.timestamp;
           lastSpeedWallMs = Date.now();
           if (targetMps > maxMps) maxMps = targetMps;
@@ -898,6 +981,7 @@
       ? (unit === 'mph' ? `±${Math.round(accM * 3.28084)} ft` : `±${Math.round(accM)} m`)
       : '--';
     $('stHead').textContent = compassDir(showSpeed ? headingDeg : null);
+    renderHeading();
     $('stAlt').textContent = showSpeed && altM !== null
       ? (unit === 'mph' ? `${Math.round(altM * 3.28084)} ft` : `${Math.round(altM)} m`)
       : '--';
