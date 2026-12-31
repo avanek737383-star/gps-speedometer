@@ -259,7 +259,7 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.2.0</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.2.1</span>
         <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
@@ -578,18 +578,98 @@
     sign.classList.toggle('stale', Date.now() - limitAtMs > 90000);
     sign.setAttribute('aria-label', 'Speed limit ' + shown + ' ' + uLabel());
   }
-  function lookupLimit(lat, lon) {
+  // Phone-side OSM lookup first (v1.2.1): NUC egress to Overpass is
+  // refused/rate-limited, the phone's own connection is not. NUC
+  // endpoint remains as fallback. Nearest tagged segment wins,
+  // directional maxspeed honoured via heading.
+  function parseMaxspeed(raw) {
+    if (!raw) return null;
+    const m = String(raw).match(/(\d+(?:\.\d+)?)\s*(mph|km\/h|kmh)?/i);
+    if (!m) return null;
+    const v = parseFloat(m[1]);
+    return (m[2] && m[2].toLowerCase() === 'mph') ? v : v / 1.609344;
+  }
+  function segDist(lat, lon, a, b) {
+    const kx = 111320 * Math.cos(lat * Math.PI / 180), ky = 110540;
+    const ax = (a.lon - lon) * kx, ay = (a.lat - lat) * ky;
+    const bx = (b.lon - lon) * kx, by = (b.lat - lat) * ky;
+    const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+    const s = L === 0 ? 0 : Math.max(0, Math.min(1, -(ax * dx + ay * dy) / L));
+    return { d: Math.hypot(ax + s * dx, ay + s * dy),
+             bearing: (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360 };
+  }
+  function applyLimit(mph) {
+    if (mph) { limitMph = mph; limitAtMs = Date.now(); }
+    renderLimit();
+  }
+  async function lookupLimit(lat, lon) {
     const now = Date.now();
     if (limitBusy) return;
     if (limitLookupAt && now - limitLookupAt.ms < 20000 &&
         haversineM(limitLookupAt.lat, limitLookupAt.lon, lat, lon) < 60) return;
     limitBusy = true; limitLookupAt = { lat, lon, ms: now };
-    const q = '/api/speed-limit?lat=' + lat + '&lon=' + lon +
-      (headingDeg !== null ? '&heading=' + headingDeg : '');
-    fetch(q).then(r => r.json()).then(d => {
-      if (d && d.ok && d.limit_mph) { limitMph = d.limit_mph; limitAtMs = Date.now(); }
-      renderLimit();
-    }).catch(() => renderLimit()).finally(() => { limitBusy = false; });
+    // Primary: Valhalla locate (OSM edges carry speed_limit km/h).
+    try {
+      const vr = await fetch('https://valhalla1.openstreetmap.de/locate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ locations: [{ lat, lon }], costing: 'auto', verbose: true }) });
+      if (vr.ok) {
+        const vd = await vr.json();
+        const edges = (vd[0] && vd[0].edges) || [];
+        let bestE = null;
+        for (const e of edges) {
+          const lim = e.edge_info && e.edge_info.speed_limit;
+          if (!lim) continue;
+          let score = e.distance || 999;
+          if (headingDeg !== null && typeof e.heading === 'number') {
+            const diff = Math.abs(((headingDeg - e.heading + 180) % 360) - 180);
+            if (diff > 60) score += 100;  // wrong-way carriageway
+          }
+          if (!bestE || score < bestE.score) bestE = { score, lim };
+        }
+        if (bestE) { applyLimit(bestE.lim / 1.609344); limitBusy = false; return; }
+      }
+    } catch (e) { /* fall through to Overpass */ }
+    const q = "[out:json][timeout:8];way(around:80," + lat + "," + lon +
+      ")[highway][~'^maxspeed'~'.'];out tags geom;";
+    const mirrors = ['https://overpass-api.de/api/interpreter',
+                     'https://overpass.kumi.systems/api/interpreter',
+                     'https://overpass.private.coffee/api/interpreter'];
+    let done = false;
+    for (const url of mirrors) {
+      try {
+        const r = await fetch(url, { method: 'POST',
+          body: new URLSearchParams({ data: q }) });
+        if (!r.ok) continue;
+        const data = await r.json();
+        let best = null;
+        for (const el of (data.elements || [])) {
+          const pts = el.geometry || [];
+          for (let i = 0; i + 1 < pts.length; i++) {
+            const sd = segDist(lat, lon, pts[i], pts[i + 1]);
+            if (!best || sd.d < best.d) best = { d: sd.d, bearing: sd.bearing, tags: el.tags || {} };
+          }
+        }
+        if (best && best.d <= 80) {
+          let raw = best.tags.maxspeed;
+          if (headingDeg !== null) {
+            const diff = Math.abs(((headingDeg - best.bearing + 180) % 360) - 180);
+            raw = best.tags[diff <= 90 ? 'maxspeed:forward' : 'maxspeed:backward'] || raw;
+          }
+          applyLimit(parseMaxspeed(raw)); done = true; break;
+        }
+        done = true; break;  // answered, just no tagged road nearby
+      } catch (e) { /* next mirror */ }
+    }
+    if (!done) {
+      try {
+        const r = await fetch('/api/speed-limit?lat=' + lat + '&lon=' + lon +
+          (headingDeg !== null ? '&heading=' + headingDeg : ''));
+        const d = await r.json();
+        applyLimit(d && d.ok ? d.limit_mph : null);
+      } catch (e) { renderLimit(); }
+    }
+    limitBusy = false;
   }
   function setUnit(u) {
     unit = u;
