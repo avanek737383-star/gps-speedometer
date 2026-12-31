@@ -86,6 +86,7 @@
       cursor: pointer;
     }
     .dial-card {
+      position: relative;
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 20px;
@@ -101,6 +102,18 @@
       display: block;
       filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.6));
     }
+    /* Posted-limit sign (v1.2.0): number only, curved square, upper-left.
+       Unit follows the dial (MPH sign in MPH, km/h sign in KM/H), no text. */
+    #limitSign {
+      position: absolute; left: 14px; top: 14px; z-index: 2;
+      width: 58px; height: 58px; border-radius: 14px;
+      background: #fff; color: #111; border: 3px solid #111;
+      display: none; align-items: center; justify-content: center;
+      font-size: 27px; font-weight: 900; font-variant-numeric: tabular-nums;
+      box-shadow: 0 4px 14px rgba(0,0,0,.35);
+    }
+    #limitSign.stale { opacity: .45; }
+    #limitSign.over { border-color: #dc2626; color: #dc2626; }
     .alt-unit-pill {
       cursor: pointer;
       font-family: inherit;
@@ -246,7 +259,7 @@
     <div class="topbar">
       <div class="brand">
         <span class="dot warn" id="gpsDot"></span>
-        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.1.11</span>
+        <span>Speedometer HUD</span> <span style="font-size:11px;color:var(--muted);font-weight:600;">v1.2.0</span>
         <span id="gpsState" style="font-size:12px; color:var(--muted); font-weight:600;">Waiting for location permission…</span>
       </div>
       <div class="controls">
@@ -258,6 +271,7 @@
 
     <div class="hud-main">
       <div class="dial-card">
+        <div id="limitSign" role="img" aria-label="Speed limit unknown"></div>
         <svg class="dial" viewBox="0 0 300 300">
           <defs>
             <linearGradient id="bezelGrad" x1="0" y1="0" x2="1" y2="1">
@@ -393,6 +407,7 @@
   // No fix yet (permission pending/denied, or GPS not acquired) means speed is
   // exactly 0. There is no placeholder/default speed; only a real GPS fix moves this.
   let hasFix = false;
+  let limitMph = null, limitAtMs = 0, limitLookupAt = null, limitBusy = false;
   let locationDenied = false;
 
   function toUnit(mps) { return unit === 'mph' ? mps * 2.236936 : mps * 3.6; }
@@ -554,11 +569,34 @@
     }
   }
 
+  function renderLimit() {
+    const sign = $('limitSign');
+    if (!limitMph) { sign.style.display = 'none'; return; }
+    const shown = Math.round(unit === 'mph' ? limitMph : limitMph * 1.609344);
+    sign.textContent = String(shown);  // number only, no unit text
+    sign.style.display = 'flex';
+    sign.classList.toggle('stale', Date.now() - limitAtMs > 90000);
+    sign.setAttribute('aria-label', 'Speed limit ' + shown + ' ' + uLabel());
+  }
+  function lookupLimit(lat, lon) {
+    const now = Date.now();
+    if (limitBusy) return;
+    if (limitLookupAt && now - limitLookupAt.ms < 20000 &&
+        haversineM(limitLookupAt.lat, limitLookupAt.lon, lat, lon) < 60) return;
+    limitBusy = true; limitLookupAt = { lat, lon, ms: now };
+    const q = '/api/speed-limit?lat=' + lat + '&lon=' + lon +
+      (headingDeg !== null ? '&heading=' + headingDeg : '');
+    fetch(q).then(r => r.json()).then(d => {
+      if (d && d.ok && d.limit_mph) { limitMph = d.limit_mph; limitAtMs = Date.now(); }
+      renderLimit();
+    }).catch(() => renderLimit()).finally(() => { limitBusy = false; });
+  }
   function setUnit(u) {
     unit = u;
     localStorage.setItem('spd_unit', u);
     $('dialUnit').textContent = uLabel();
     buildDial();
+    renderLimit();
     render();
   }
 
@@ -688,6 +726,7 @@
           if (targetMps > maxMps) maxMps = targetMps;
           kickNeedle();
         }
+        lookupLimit(c.latitude, c.longitude);
         $('gpsDot').className = 'dot live';
         $('gpsState').textContent = 'GPS Active';
         render();
@@ -747,6 +786,8 @@
     $('needle').setAttribute('transform', `rotate(${deg.toFixed(1)} 150 150)`);
 
     const over = showSpeed && speedCap > 0 && val > speedCap;
+    $('limitSign').classList.toggle('over',
+      !!(showSpeed && limitMph && val > (unit === 'mph' ? limitMph : limitMph * 1.609344)));
     document.body.classList.toggle('overspeed', over);
   }
 

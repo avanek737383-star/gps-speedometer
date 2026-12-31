@@ -2,7 +2,11 @@
 """Speedometer HUD: Persistent Tailscale HTTPS Ad-Free GPS Speedometer."""
 
 import json
+import math
 import os
+import re
+import time
+import urllib.parse
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +26,9 @@ ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
 MANIFEST = {
     "name": "Speedometer HUD - Ad-Free",
     "short_name": "Speedometer",
-    "start_url": "/",
+    "id": "speedometer-hud",
+    "scope": "/",
+    "start_url": "/?source=pwa",
     "display": "standalone",
     "background_color": "#070b12",
     "theme_color": "#070b12",
@@ -31,6 +37,79 @@ MANIFEST = {
     ],
 }
 
+
+
+# --- OSM speed-limit lookup (v1.2.0, Andrew Dec 31 2026) ---
+# Nearest tagged road wins; directional maxspeed honoured via heading.
+_LIMIT_CACHE = {}
+_OVERPASS = ("https://overpass-api.de/api/interpreter",
+             "https://overpass.kumi.systems/api/interpreter")
+
+def parse_maxspeed(raw):
+    """OSM maxspeed -> mph float, or None. Bare numbers are km/h per OSM
+    convention outside mph-tagged countries; US roads tag '55 mph'."""
+    if not raw:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(mph|km/h|kmh)?", str(raw), re.I)
+    if not m:
+        return None
+    v = float(m.group(1)); unit = (m.group(2) or "").lower()
+    if unit == "mph":
+        return v
+    return v / 1.609344
+
+def _seg_dist_m(lat, lon, a, b):
+    kx = 111320 * math.cos(math.radians(lat)); ky = 110540
+    ax, ay = (a[1]-lon)*kx, (a[0]-lat)*ky
+    bx, by = (b[1]-lon)*kx, (b[0]-lat)*ky
+    dx, dy = bx-ax, by-ay
+    L = dx*dx + dy*dy
+    s = 0 if L == 0 else max(0, min(1, -(ax*dx+ay*dy)/L))
+    px, py = ax+s*dx, ay+s*dy
+    return math.hypot(px, py), math.degrees(math.atan2(dx, dy)) % 360
+
+def speed_limit(lat, lon, heading=None):
+    key = (round(lat, 3), round(lon, 3))
+    hit = _LIMIT_CACHE.get(key)
+    if hit and time.time() - hit[0] < 120:
+        return hit[1]
+    q = ("[out:json][timeout:8];way(around:80,%f,%f)[highway]"
+         "[~'^maxspeed'~'.'];out tags geom;" % (lat, lon))
+    data = None
+    for url in _OVERPASS:
+        try:
+            req = urllib.request.Request(
+                url, data=urllib.parse.urlencode({"data": q}).encode(),
+                headers={"User-Agent": "VanEkSpeedometer/1.2 (tailnet personal)"})
+            with urllib.request.urlopen(req, timeout=9) as r:
+                data = json.loads(r.read())
+            break
+        except Exception:
+            continue
+    best = None
+    for el in (data or {}).get("elements", []):
+        tags = el.get("tags", {}); geom = el.get("geometry") or []
+        pts = [(g["lat"], g["lon"]) for g in geom]
+        for a, b in zip(pts, pts[1:]):
+            dist, bearing = _seg_dist_m(lat, lon, a, b)
+            if best is None or dist < best[0]:
+                best = (dist, bearing, tags)
+    out = {"ok": False, "source": "OpenStreetMap"}
+    if best and best[0] <= 80:
+        dist, bearing, tags = best
+        raw = tags.get("maxspeed")
+        if heading is not None:
+            diff = abs((heading - bearing + 180) % 360 - 180)
+            raw = tags.get("maxspeed:forward" if diff <= 90
+                           else "maxspeed:backward", raw)
+        mph = parse_maxspeed(raw)
+        if mph:
+            out = {"ok": True, "limit_mph": round(mph, 1),
+                   "limit_kmh": round(mph * 1.609344, 1),
+                   "road": tags.get("name") or tags.get("ref") or "",
+                   "distance_m": round(dist), "source": "OpenStreetMap"}
+    _LIMIT_CACHE[key] = (time.time(), out)
+    return out
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -91,6 +170,16 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             with open(os.path.join(BASE_DIR, "index.html"), "rb") as f:
                 self._send(200, "text/html; charset=utf-8", f.read())
+        elif path == "/api/speed-limit":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                lat = float(qs["lat"][0]); lon = float(qs["lon"][0])
+                heading = float(qs["heading"][0]) if "heading" in qs else None
+                assert -90 <= lat <= 90 and -180 <= lon <= 180
+            except Exception:
+                self._send(400, "application/json", json.dumps({"ok": False, "error": "bad lat/lon"}))
+                return
+            self._send(200, "application/json", json.dumps(speed_limit(lat, lon, heading)))
         elif path == "/healthz":
             self._send(200, "application/json", json.dumps({"ok": True, "service": "speedometer-hud", "version": open(os.path.join(BASE_DIR,"VERSION")).read().strip(), "port": PORT}))
         elif path == "/icon.svg":
